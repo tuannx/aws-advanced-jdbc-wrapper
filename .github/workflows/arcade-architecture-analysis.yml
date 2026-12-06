@@ -21,9 +21,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Run arcade-agent architecture analysis
-        uses: arcade-agent/arcade-agent/actions/analyze@v0.4.2
+        uses: arcade-agent/arcade-agent/actions/analyze@v0.5.0
         with:
-          arcade-agent-version: "0.4.2"
+          arcade-agent-version: "0.5.0"
           source-path: "wrapper"
           language: "java"
           install-extras: "[languages]"
