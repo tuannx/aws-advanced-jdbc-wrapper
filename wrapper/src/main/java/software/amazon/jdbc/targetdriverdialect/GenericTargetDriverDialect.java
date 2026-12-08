@@ -22,6 +22,7 @@ import java.sql.Connection;
 import java.sql.Driver;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
+import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.Collections;
@@ -39,6 +40,8 @@ import software.amazon.jdbc.PluginService;
 import software.amazon.jdbc.PropertyDefinition;
 import software.amazon.jdbc.util.Messages;
 import software.amazon.jdbc.util.PropertyUtils;
+import software.amazon.jdbc.util.SqlExceptionFactory;
+import software.amazon.jdbc.util.SqlState;
 
 public class GenericTargetDriverDialect implements TargetDriverDialect {
 
@@ -233,17 +236,22 @@ public class GenericTargetDriverDialect implements TargetDriverDialect {
   }
 
   public boolean isDriverRegistered() throws SQLException {
-    throw new SQLException(Messages.get("TargetDriverDialect.unsupported"));
+    throw SqlExceptionFactory.create(SqlState.FEATURE_NOT_SUPPORTED, Messages.get("TargetDriverDialect.unsupported"));
   }
 
   public void registerDriver() throws SQLException {
-    throw new SQLException(Messages.get("TargetDriverDialect.unsupported"));
+    throw SqlExceptionFactory.create(SqlState.FEATURE_NOT_SUPPORTED, Messages.get("TargetDriverDialect.unsupported"));
   }
 
   @Override
   public boolean ping(@NonNull Connection connection) {
+    return this.ping(connection, 10);
+  }
+
+  @Override
+  public boolean ping(@NonNull Connection connection, final int timeoutSec) {
     try {
-      return connection.isValid(10); // 10s
+      return connection.isValid(timeoutSec);
     } catch (SQLException e) {
       return false;
     }
@@ -299,6 +307,12 @@ public class GenericTargetDriverDialect implements TargetDriverDialect {
       return rs.getBytes((Integer) columnRef);
     }
     return rs.getBytes((String) columnRef);
+  }
+
+  @Override
+  public @Nullable String getBaseColumnName(@NonNull ResultSetMetaData metaData, int column)
+      throws SQLException {
+    return metaData.getColumnName(column);
   }
 
   @Override

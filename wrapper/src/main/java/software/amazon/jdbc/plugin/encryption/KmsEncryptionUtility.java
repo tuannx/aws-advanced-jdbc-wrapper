@@ -18,6 +18,7 @@ package software.amazon.jdbc.plugin.encryption;
 
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.time.Duration;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.logging.Logger;
@@ -34,6 +35,8 @@ import software.amazon.jdbc.plugin.encryption.service.EncryptionService;
 import software.amazon.jdbc.targetdriverdialect.TargetDriverDialect;
 import software.amazon.jdbc.util.Messages;
 import software.amazon.jdbc.util.ResourceLock;
+import software.amazon.jdbc.util.SqlExceptionFactory;
+import software.amazon.jdbc.util.SqlState;
 
 /**
  * Main encryption plugin that integrates with the AWS Advanced JDBC Wrapper to provide transparent
@@ -47,10 +50,16 @@ public class KmsEncryptionUtility {
   private static final Logger LOGGER = Logger.getLogger(KmsEncryptionUtility.class.getName());
   private final ResourceLock resourceLock = new ResourceLock();
 
+  /**
+   * How long to skip new attempts to load the metadata after one failed. If
+   * metadataCacheRefreshIntervalMs is shorter, that is used instead.
+   */
+  static final Duration INIT_RETRY_BACKOFF = Duration.ofSeconds(5);
+
   // Plugin configuration
   private EncryptionConfig config;
-  private MetadataManager metadataManager;
-  private KeyManager keyManager;
+  private volatile MetadataManager metadataManager;
+  private volatile KeyManager keyManager;
   private EncryptionService encryptionService;
   private KmsClient kmsClient;
 
@@ -58,6 +67,10 @@ public class KmsEncryptionUtility {
   // Nullable: the default constructor leaves it unset for backward compatibility.
   private @Nullable PluginService pluginService;
   private IndependentDataSource independentDataSource;
+
+  // System.nanoTime() of the last failed attempt to load the metadata, or 0 if none has failed.
+  // Guarded by resourceLock.
+  private long lastInitFailureNanos;
 
   // Monitoring and metrics
   private AuditLogger auditLogger;
@@ -131,6 +144,11 @@ public class KmsEncryptionUtility {
       this.config = loadConfiguration(properties);
       config.validate();
 
+      if (!config.restrictsMasterKeys()) {
+        LOGGER.warning(() -> Messages.get("KmsEncryptionUtility.noAllowList",
+            new Object[]{EncryptionConfig.ALLOWED_MASTER_KEY_ARNS.name}));
+      }
+
       // Initialize AWS KMS client
       this.kmsClient = createKmsClient(config);
 
@@ -145,8 +163,10 @@ public class KmsEncryptionUtility {
 
     } catch (Exception e) {
       LOGGER.severe(() -> Messages.get("KmsEncryptionUtility.initFailed", new Object[]{e.getMessage()}));
-      throw new SQLException(
-          Messages.get("KmsEncryptionUtility.pluginInitFailed", new Object[]{e.getMessage(), e}));
+      throw SqlExceptionFactory.create(
+          SqlState.INVALID_ATTRIBUTE_VALUE,
+          Messages.get("KmsEncryptionUtility.pluginInitFailed", new Object[]{e.getMessage(), e}),
+          e);
     }
   }
 
@@ -161,42 +181,94 @@ public class KmsEncryptionUtility {
       return; // Already initialized
     }
 
-    try {
-      // Captured into a local so the null check survives the intervening method calls.
-      final @Nullable PluginService currentPluginService = this.pluginService;
-      if (currentPluginService != null) {
-        // Create independent DataSource using PluginService
-        this.independentDataSource =
-            new IndependentDataSource(currentPluginService, pluginProperties);
-
-        // Log success
-        auditLogger.logConnectionParameterExtraction("PluginService", "PLUGIN_SERVICE", true, null);
-
-        // Initialize managers with PluginService
-        this.keyManager = new KeyManager(kmsClient, currentPluginService, config);
-        this.metadataManager = new MetadataManager(currentPluginService, config);
-        metadataManager.initialize();
-
-        LOGGER.info(Messages.get("KmsEncryptionUtility.initWithPluginService"));
-
-      } else {
-        LOGGER.severe(Messages.get("KmsEncryptionUtility.pluginServiceNotAvailable"));
-
-        auditLogger.logConnectionParameterExtraction(
-            "PluginService", "PLUGIN_SERVICE", false, "PluginService not available");
-
-        throw new SQLException(Messages.get("KmsEncryptionUtility.pluginServiceNotAvailableExc"));
+    // One attempt at a time. After a failed attempt, later calls do not try again until a short
+    // backoff has passed, so a database that keeps failing (for example one
+    // without the metadata tables) does not cost every statement a failed query and a new set of
+    // managers.
+    try (ResourceLock lock = resourceLock.obtain()) {
+      if (metadataManager != null) {
+        return;
+      }
+      if (lastInitFailureNanos != 0
+          && System.nanoTime() - lastInitFailureNanos < initRetryBackoff().toNanos()) {
+        throw SqlExceptionFactory.create(SqlState.GENERAL_ERROR, Messages.get("KmsEncryptionUtility.initRetryBackoff"));
       }
 
-    } catch (MetadataException e) {
-      LOGGER.severe(() -> Messages.get("KmsEncryptionUtility.initWithDatabaseFailed", new Object[]{e.getMessage()}));
-      throw new SQLException(
-          Messages.get("KmsEncryptionUtility.initWithDatabaseFailedExc", new Object[]{e.getMessage(), e}));
-    } catch (Exception e) {
-      LOGGER.severe(() -> Messages.get(
-          "KmsEncryptionUtility.initWithPluginServiceFailed", new Object[]{e.getMessage()}));
-      throw new SQLException(
-          Messages.get("KmsEncryptionUtility.initPluginFailed", new Object[]{e.getMessage(), e}));
+      MetadataManager newMetadataManager = null;
+      try {
+        // Captured into a local so the null check survives the intervening method calls.
+        final @Nullable PluginService currentPluginService = this.pluginService;
+        if (currentPluginService != null) {
+          // Create independent DataSource using PluginService
+          final IndependentDataSource newIndependentDataSource =
+              new IndependentDataSource(currentPluginService, pluginProperties);
+
+          // Log success
+          auditLogger.logConnectionParameterExtraction("PluginService", "PLUGIN_SERVICE", true, null);
+
+          // Initialize managers with PluginService. They are stored only once the metadata has
+          // loaded: if it fails (for example the metadata tables do not exist yet), a later call
+          // starts over instead of finding a manager whose metadata never loaded.
+          final KeyManager newKeyManager = new KeyManager(kmsClient, currentPluginService, config);
+          newMetadataManager = new MetadataManager(currentPluginService, config);
+          newMetadataManager.initialize();
+
+          this.independentDataSource = newIndependentDataSource;
+          this.keyManager = newKeyManager;
+          this.metadataManager = newMetadataManager;
+          this.lastInitFailureNanos = 0;
+
+          LOGGER.info(Messages.get("KmsEncryptionUtility.initWithPluginService"));
+
+        } else {
+          LOGGER.severe(Messages.get("KmsEncryptionUtility.pluginServiceNotAvailable"));
+
+          auditLogger.logConnectionParameterExtraction(
+              "PluginService", "PLUGIN_SERVICE", false, "PluginService not available");
+
+          throw SqlExceptionFactory.create(
+              SqlState.GENERAL_ERROR,
+              Messages.get("KmsEncryptionUtility.pluginServiceNotAvailableExc"));
+        }
+
+      } catch (MetadataException e) {
+        recordInitFailure(newMetadataManager);
+        LOGGER.severe(() -> Messages.get("KmsEncryptionUtility.initWithDatabaseFailed", new Object[]{e.getMessage()}));
+        throw SqlExceptionFactory.create(
+            SqlState.GENERAL_ERROR,
+            Messages.get("KmsEncryptionUtility.initWithDatabaseFailedExc", new Object[]{e.getMessage(), e}),
+            e);
+      } catch (Exception e) {
+        recordInitFailure(newMetadataManager);
+        LOGGER.severe(() -> Messages.get(
+            "KmsEncryptionUtility.initWithPluginServiceFailed", new Object[]{e.getMessage()}));
+        throw SqlExceptionFactory.create(
+            SqlState.GENERAL_ERROR,
+            Messages.get("KmsEncryptionUtility.initPluginFailed", new Object[]{e.getMessage(), e}),
+            e);
+      }
+    }
+  }
+
+  /**
+   * Returns how long to skip new attempts after a failed one: the short backoff, or the metadata
+   * refresh interval if that is shorter. A refresh interval of zero or less means the background
+   * refresh is off; it does not shorten the backoff.
+   */
+  private Duration initRetryBackoff() {
+    final Duration refreshInterval = config.getMetadataRefreshInterval();
+    if (refreshInterval.isZero() || refreshInterval.isNegative()
+        || refreshInterval.compareTo(INIT_RETRY_BACKOFF) >= 0) {
+      return INIT_RETRY_BACKOFF;
+    }
+    return refreshInterval;
+  }
+
+  /** Starts the retry backoff and stops the refresh executor of a manager that failed to load. */
+  private void recordInitFailure(final @Nullable MetadataManager failedMetadataManager) {
+    this.lastInitFailureNanos = Math.max(System.nanoTime(), 1);
+    if (failedMetadataManager != null) {
+      failedMetadataManager.shutdown();
     }
   }
 
@@ -249,7 +321,8 @@ public class KmsEncryptionUtility {
    */
   public void ensureInitializedWithConnection(Connection conn) throws SQLException {
     if (!initialized.get()) {
-      throw new SQLException(Messages.get("KmsEncryptionUtility.pluginNotInitialized"));
+      throw SqlExceptionFactory.create(
+          SqlState.GENERAL_ERROR, Messages.get("KmsEncryptionUtility.pluginNotInitialized"));
     }
     if (metadataManager == null) {
       initializeWithDataSource();
@@ -296,19 +369,16 @@ public class KmsEncryptionUtility {
   }
 
   /**
-   * Loads configuration from properties.
+   * Loads configuration from properties. The properties are only read: when {@code kms.region} is
+   * not set, the region is taken from the key ARNs in {@code encryptionAllowedMasterKeyArns}.
    *
    * @param properties Configuration properties
    * @return EncryptionConfig instance
-   * @throws SQLException if configuration is invalid
+   * @throws SQLException if configuration is invalid, including when no region is set and none can
+   *     be taken from the key ARNs
    */
   private EncryptionConfig loadConfiguration(Properties properties) throws SQLException {
     try {
-      // Set default region if not provided
-      if (!properties.containsKey("kms.region")) {
-        properties.setProperty("kms.region", "us-east-1");
-      }
-
       EncryptionConfig config = EncryptionConfig.fromProperties(properties);
 
       LOGGER.info(() -> Messages.get("KmsEncryptionUtility.configLoaded", new Object[]{config.getKmsRegion(),
@@ -318,8 +388,10 @@ public class KmsEncryptionUtility {
 
     } catch (Exception e) {
       LOGGER.severe(() -> Messages.get("KmsEncryptionUtility.configLoadFailed", new Object[]{e.getMessage()}));
-      throw new SQLException(
-          Messages.get("KmsEncryptionUtility.invalidConfig", new Object[]{e.getMessage(), e}));
+      throw SqlExceptionFactory.create(
+          SqlState.INVALID_ATTRIBUTE_VALUE,
+          Messages.get("KmsEncryptionUtility.invalidConfig", new Object[]{e.getMessage(), e}),
+          e);
     }
   }
 

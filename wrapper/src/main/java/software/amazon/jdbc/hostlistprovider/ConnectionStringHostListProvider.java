@@ -28,8 +28,11 @@ import org.checkerframework.checker.nullness.qual.NonNull;
 import software.amazon.jdbc.AwsWrapperProperty;
 import software.amazon.jdbc.HostRole;
 import software.amazon.jdbc.HostSpec;
+import software.amazon.jdbc.PropertyDefinition;
 import software.amazon.jdbc.util.ConnectionUrlParser;
 import software.amazon.jdbc.util.Messages;
+import software.amazon.jdbc.util.SqlExceptionFactory;
+import software.amazon.jdbc.util.SqlState;
 
 public class ConnectionStringHostListProvider implements StaticHostListProvider {
 
@@ -48,6 +51,10 @@ public class ConnectionStringHostListProvider implements StaticHostListProvider 
           "false",
           "Set to true if you are providing a connection string with multiple comma-delimited hosts and your "
               + "cluster has only one writer. The writer must be the first host in the connection string");
+
+  static {
+    PropertyDefinition.registerPluginProperties(ConnectionStringHostListProvider.class);
+  }
 
   public ConnectionStringHostListProvider(
       final @NonNull Properties properties,
@@ -76,8 +83,11 @@ public class ConnectionStringHostListProvider implements StaticHostListProvider 
         this.connectionUrlParser.getHostsFromConnectionUrl(this.initialUrl, this.isSingleWriterConnectionString,
             this.hostListProviderService::getHostSpecBuilder));
     if (this.hostList.isEmpty()) {
-      throw new SQLException(Messages.get("ConnectionStringHostListProvider.parsedListEmpty",
-          new Object[] {this.initialUrl}));
+      throw SqlExceptionFactory.create(
+          SqlState.INVALID_ATTRIBUTE_VALUE,
+          Messages.get(
+              "ConnectionStringHostListProvider.parsedListEmpty",
+              new Object[] {ConnectionUrlParser.maskUrlPassword(this.initialUrl)}));
     }
 
     this.hostListProviderService.setInitialConnectionHostSpec(this.hostList.get(0));

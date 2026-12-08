@@ -44,6 +44,8 @@ import software.amazon.jdbc.util.FullServicesContainer;
 import software.amazon.jdbc.util.Messages;
 import software.amazon.jdbc.util.RdsUrlType;
 import software.amazon.jdbc.util.RdsUtils;
+import software.amazon.jdbc.util.SqlExceptionFactory;
+import software.amazon.jdbc.util.SqlState;
 import software.amazon.jdbc.util.StringUtils;
 import software.amazon.jdbc.util.Utils;
 import software.amazon.jdbc.util.WrapperUtils;
@@ -204,10 +206,17 @@ public class AuroraInitialConnectionStrategyPlugin extends AbstractConnectionPlu
       final JdbcCallable<Connection, SQLException> connectFunc)
       throws SQLException {
     final RdsUrlType urlType = this.rdsUtils.identifyRdsType(originalConnectHost.getHost());
-    final InstanceSubstitutionStrategy substitutionStrategy =
+    InstanceSubstitutionStrategy substitutionStrategy =
         this.getInstanceSubstitutionStrategy(props, urlType, isInitialConnection, originalConnectHost.getHost());
-    final HostRole roleToVerify = this.getRoleToVerify(
+    HostRole roleToVerify = this.getRoleToVerify(
         urlType, isInitialConnection, props, originalConnectHost.getHost());
+    // A cluster writer endpoint is treated as inactive (Global Database secondary region) when the topology places
+    // the writer in another region. That topology can be outdated, for example during a switchover, so it is
+    // checked again once a connection has been opened. A topology with no writer yet (first connection) is not a
+    // secondary region and gets no recheck.
+    boolean writerInAnotherRegion = isInitialConnection
+        && urlType == RdsUrlType.RDS_WRITER_CLUSTER
+        && this.isWriterInAnotherRegion(originalConnectHost.getHost());
     final long endTimeNano = System.nanoTime() + this.openConnectionRetryTimeoutNano;
 
     // Hold the candidate connection in an AtomicConnection so that it can never leak: its LazyCleaner safety net
@@ -229,6 +238,26 @@ public class AuroraInitialConnectionStrategyPlugin extends AbstractConnectionPlu
             // openCandidateConnection always stores a connection on success; if none is present the
             // attempt did not yield a usable connection, so retry until the timeout is reached.
             continue;
+          }
+
+          if (writerInAnotherRegion) {
+            try {
+              this.pluginService.refreshHostList();
+            } catch (SQLException ex) {
+              // Best effort: keep the current topology; the connection is checked against it below.
+            }
+            if (this.isActiveClusterWriterEndpoint(originalConnectHost.getHost())) {
+              // The endpoint's region is the primary region now: only a writer connection should be accepted, so the
+              // connection opened through the endpoint's DNS is verified, and the next attempt, if any, goes to the
+              // writer instance instead of through the endpoint's DNS.
+              writerInAnotherRegion = false;
+              substitutionStrategy = this.getInstanceSubstitutionStrategy(
+                  props, urlType, isInitialConnection, originalConnectHost.getHost());
+              roleToVerify = this.getRoleToVerify(urlType, isInitialConnection, props, originalConnectHost.getHost());
+              LOGGER.fine(() -> Messages.get(
+                  "AuroraInitialConnectionStrategyPlugin.writerEndpointBecameActive",
+                  new Object[] {originalConnectHost.getHost()}));
+            }
           }
 
           if (roleToVerify == null) {
@@ -269,12 +298,13 @@ public class AuroraInitialConnectionStrategyPlugin extends AbstractConnectionPlu
 
           // Failed to verify the connection. We will try to get a verified connection again on the next iteration.
           final HostSpec finalCandidateHost = candidateHost;
+          final HostRole finalRoleToVerify = roleToVerify;
           LOGGER.finest(() -> Messages.get(
               "AuroraInitialConnectionStrategyPlugin.incorrectRole",
-              new Object[]{finalCandidateHost.getHost(), roleToVerify}));
+              new Object[]{finalCandidateHost.getHost(), finalRoleToVerify}));
           this.servicesContainer.getImportantEventService().registerEvent(() -> Messages.get(
               "AuroraInitialConnectionStrategyPlugin.incorrectRole",
-              new Object[]{finalCandidateHost.getHost(), roleToVerify}));
+              new Object[]{finalCandidateHost.getHost(), finalRoleToVerify}));
           // Close the unverified candidate connection before retrying.
           candidateConnHolder.set(null);
           this.delay(this.retryDelayMs);
@@ -290,6 +320,20 @@ public class AuroraInitialConnectionStrategyPlugin extends AbstractConnectionPlu
           }
 
           if (this.pluginService.isNetworkException(ex, this.pluginService.getTargetDriverDialect())) {
+            if (roleToVerify == HostRole.WRITER
+                || substitutionStrategy == InstanceSubstitutionStrategy.SUBSTITUTE_WITH_WRITER) {
+              // The writer is picked from the topology regardless of its availability flag, so after a
+              // failover this loop would keep dialing the demoted writer until it comes back as a reader.
+              // Pick up the topology the monitor already has; if it still names the host that just failed,
+              // give the cluster a moment before retrying instead of hammering it.
+              // candidateHost is null when the connect itself threw, so compare the topology's writer
+              // before and after the refresh rather than against the candidate.
+              final HostSpec writerBeforeRefresh = Utils.getWriter(this.pluginService.getAllHosts());
+              this.refreshHostListAfterNetworkError();
+              if (this.isSameWriter(writerBeforeRefresh, Utils.getWriter(this.pluginService.getAllHosts()))) {
+                this.delayAfterNetworkError();
+              }
+            }
             // Retry connection.
             continue;
           }
@@ -310,7 +354,7 @@ public class AuroraInitialConnectionStrategyPlugin extends AbstractConnectionPlu
       candidateConnHolder.clean();
     }
 
-    throw new SQLException(Messages.get(
+    throw SqlExceptionFactory.create(SqlState.TIMEOUT_EXPIRED, Messages.get(
         "AuroraInitialConnectionStrategyPlugin.timeout",
         new Object[] {
             TimeUnit.NANOSECONDS.toMillis(this.openConnectionRetryTimeoutNano),
@@ -471,6 +515,31 @@ public class AuroraInitialConnectionStrategyPlugin extends AbstractConnectionPlu
     return InstanceSubstitutionStrategy.DO_NOT_SUBSTITUTE;
   }
 
+  /**
+   * Whether the current topology places the writer in the region of the given cluster writer endpoint, which makes
+   * the endpoint active.
+   *
+   * @param clusterWriterEndpoint the cluster writer endpoint host
+   * @return true if the topology has a writer instance in the endpoint's region
+   */
+  protected boolean isActiveClusterWriterEndpoint(final @NonNull String clusterWriterEndpoint) {
+    final HostSpec writer = Utils.getWriter(this.pluginService.getAllHosts());
+    return writer != null
+        && this.rdsUtils.isRdsInstance(writer.getHost())
+        && this.rdsUtils.isSameRegion(writer.getHost(), clusterWriterEndpoint);
+  }
+
+  /**
+   * Whether the topology places the writer in a region other than the endpoint's (a Global Database secondary
+   * region). False when the topology has no writer yet.
+   */
+  protected boolean isWriterInAnotherRegion(final @NonNull String clusterWriterEndpoint) {
+    final HostSpec writer = Utils.getWriter(this.pluginService.getAllHosts());
+    return writer != null
+        && this.rdsUtils.isRdsInstance(writer.getHost())
+        && !this.rdsUtils.isSameRegion(writer.getHost(), clusterWriterEndpoint);
+  }
+
   protected void validateSubstitutionStrategy(@NonNull InstanceSubstitutionStrategy setting, RdsUrlType urlType)
       throws SQLException {
     if (setting == InstanceSubstitutionStrategy.DO_NOT_SUBSTITUTE) {
@@ -478,7 +547,7 @@ public class AuroraInitialConnectionStrategyPlugin extends AbstractConnectionPlu
     }
 
     if (urlType == RdsUrlType.RDS_INSTANCE) {
-      throw new SQLException(Messages.get(
+      throw SqlExceptionFactory.create(SqlState.INVALID_ATTRIBUTE_VALUE, Messages.get(
           "AuroraInitialConnectionStrategyPlugin.invalidSettingForInstanceEndpoint",
           new Object[] {ENDPOINT_SUBSTITUTION_ROLE.name}));
     }
@@ -491,20 +560,20 @@ public class AuroraInitialConnectionStrategyPlugin extends AbstractConnectionPlu
     // so SUBSTITUTE_WRITER is not allowed.
     if (setting == InstanceSubstitutionStrategy.SUBSTITUTE_WITH_WRITER
         && (urlType == RdsUrlType.RDS_READER_CLUSTER || urlType == RdsUrlType.RDS_CUSTOM_CLUSTER)) {
-      throw new SQLException(Messages.get(
+      throw SqlExceptionFactory.create(SqlState.INVALID_ATTRIBUTE_VALUE, Messages.get(
           "AuroraInitialConnectionStrategyPlugin.invalidSettingForEndpoint",
           new Object[] {ENDPOINT_SUBSTITUTION_ROLE.name, "writer", "reader cluster or custom cluster"}));
     }
 
     if (setting == InstanceSubstitutionStrategy.SUBSTITUTE_WITH_READER
         && (urlType == RdsUrlType.RDS_WRITER_CLUSTER || urlType == RdsUrlType.RDS_GLOBAL_WRITER_CLUSTER)) {
-      throw new SQLException(Messages.get(
+      throw SqlExceptionFactory.create(SqlState.INVALID_ATTRIBUTE_VALUE, Messages.get(
           "AuroraInitialConnectionStrategyPlugin.invalidSettingForEndpoint",
           new Object[] {ENDPOINT_SUBSTITUTION_ROLE.name, "reader", "writer cluster or global cluster"}));
     }
 
     if (setting == InstanceSubstitutionStrategy.SUBSTITUTE_WITH_ANY && urlType != RdsUrlType.RDS_CUSTOM_CLUSTER) {
-      throw new SQLException(Messages.get(
+      throw SqlExceptionFactory.create(SqlState.INVALID_ATTRIBUTE_VALUE, Messages.get(
           "AuroraInitialConnectionStrategyPlugin.invalidSettingForEndpoint",
           new Object[] {ENDPOINT_SUBSTITUTION_ROLE.name, "any", "writer cluster, reader cluster, or global cluster"}));
     }
@@ -575,7 +644,7 @@ public class AuroraInitialConnectionStrategyPlugin extends AbstractConnectionPlu
 
     if (setting == RoleVerificationSetting.READER
         && (urlType == RdsUrlType.RDS_WRITER_CLUSTER || urlType == RdsUrlType.RDS_GLOBAL_WRITER_CLUSTER)) {
-      throw new SQLException(Messages.get(
+      throw SqlExceptionFactory.create(SqlState.INVALID_ATTRIBUTE_VALUE, Messages.get(
           "AuroraInitialConnectionStrategyPlugin.invalidSettingForEndpoint",
           new Object[]{VERIFY_OPENED_CONNECTION_ROLE.name, "reader", "writer cluster or global cluster"}));
     }
@@ -583,10 +652,40 @@ public class AuroraInitialConnectionStrategyPlugin extends AbstractConnectionPlu
     // When you create a custom cluster, it can only be of type "reader" or type "any".
     if (setting == RoleVerificationSetting.WRITER
         && (urlType == RdsUrlType.RDS_READER_CLUSTER || urlType == RdsUrlType.RDS_CUSTOM_CLUSTER)) {
-      throw new SQLException(Messages.get(
+      throw SqlExceptionFactory.create(SqlState.INVALID_ATTRIBUTE_VALUE, Messages.get(
           "AuroraInitialConnectionStrategyPlugin.invalidSettingForEndpoint",
           new Object[]{VERIFY_OPENED_CONNECTION_ROLE.name, "writer", "reader cluster or custom cluster"}));
     }
+  }
+
+  /**
+   * Best-effort topology refresh after a candidate writer refused the connection with a network error.
+   * A failed refresh is logged and otherwise ignored: the retry loop goes on with the topology it has.
+   */
+  protected void refreshHostListAfterNetworkError() {
+    try {
+      this.pluginService.forceRefreshHostList();
+    } catch (SQLException refreshEx) {
+      LOGGER.finest(() -> Messages.get(
+          "AuroraInitialConnectionStrategyPlugin.topologyRefreshFailedAfterNetworkError",
+          new Object[] {refreshEx.getMessage()}));
+    }
+  }
+
+  /**
+   * True unless the refresh produced a writer the loop has not tried yet: a different host, or a writer
+   * where there was none. A topology that still has no writer counts as unchanged.
+   */
+  protected boolean isSameWriter(final @Nullable HostSpec before, final @Nullable HostSpec after) {
+    if (after == null) {
+      return true;
+    }
+    return before != null && before.getHost().equalsIgnoreCase(after.getHost());
+  }
+
+  // Separate from delay() so tests can tell this wait apart from the wrong-role one.
+  protected void delayAfterNetworkError() {
+    this.delay(this.retryDelayMs);
   }
 
   private void delay(final long delayMs) {
@@ -685,7 +784,7 @@ public class AuroraInitialConnectionStrategyPlugin extends AbstractConnectionPlu
 
       InstanceSubstitutionStrategy strategy = strategiesByKey.get(value.toLowerCase());
       if (strategy == null) {
-        throw new SQLException(Messages.get(
+        throw SqlExceptionFactory.create(SqlState.INVALID_ATTRIBUTE_VALUE, Messages.get(
             "AuroraInitialConnectionStrategyPlugin.invalidPropertyValue",
             new Object[]{ENDPOINT_SUBSTITUTION_ROLE.name, value, ENDPOINT_SUBSTITUTION_ROLE.getChoices()}));
       }
@@ -729,7 +828,7 @@ public class AuroraInitialConnectionStrategyPlugin extends AbstractConnectionPlu
 
       RoleVerificationSetting verification = settingsByKey.get(value.toLowerCase());
       if (verification == null) {
-        throw new SQLException(Messages.get(
+        throw SqlExceptionFactory.create(SqlState.INVALID_ATTRIBUTE_VALUE, Messages.get(
             "AuroraInitialConnectionStrategyPlugin.invalidPropertyValue",
             new Object[]{VERIFY_OPENED_CONNECTION_ROLE.name, value, VERIFY_OPENED_CONNECTION_ROLE.getChoices()}));
       }

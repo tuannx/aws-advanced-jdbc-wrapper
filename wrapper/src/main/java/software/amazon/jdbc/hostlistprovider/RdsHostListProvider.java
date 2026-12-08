@@ -38,6 +38,8 @@ import software.amazon.jdbc.util.Messages;
 import software.amazon.jdbc.util.RdsUrlType;
 import software.amazon.jdbc.util.RdsUtils;
 import software.amazon.jdbc.util.ResourceLock;
+import software.amazon.jdbc.util.SqlExceptionFactory;
+import software.amazon.jdbc.util.SqlState;
 import software.amazon.jdbc.util.Utils;
 import software.amazon.jdbc.util.events.MonitorStopEvent;
 
@@ -136,7 +138,11 @@ public class RdsHostListProvider implements DynamicHostListProvider, CanReleaseR
         connectionUrlParser.getHostsFromConnectionUrl(this.originalUrl, false,
             this.hostListProviderService::getHostSpecBuilder);
     if (this.initialHostList == null || this.initialHostList.isEmpty()) {
-      throw new SQLException(Messages.get("RdsHostListProvider.parsedListEmpty", new Object[] {this.originalUrl}));
+      throw SqlExceptionFactory.create(
+          SqlState.INVALID_ATTRIBUTE_VALUE,
+          Messages.get(
+              "RdsHostListProvider.parsedListEmpty",
+              new Object[] {ConnectionUrlParser.maskUrlPassword(this.originalUrl)}));
     }
     this.initialHostSpec = this.initialHostList.get(0);
     this.hostListProviderService.setInitialConnectionHostSpec(this.initialHostSpec);
@@ -158,11 +164,13 @@ public class RdsHostListProvider implements DynamicHostListProvider, CanReleaseR
               .port(this.initialHostSpec.getPort())
               .build();
 
-      // A bare "?" template means the connection host is not a recognized RDS endpoint and no
+      // A bare "?" template usually means the connection host is not a recognized RDS endpoint and no
       // clusterInstanceHostPattern was supplied. In that case the driver cannot build resolvable
       // DB instance endpoints from the topology, so topology monitoring / instance-level failover
-      // will not work. Warn the user (this is easy to hit silently when upgrading).
-      if ("?".equals(this.instanceTemplate.getHost())) {
+      // will not work. Warn the user (this is easy to hit silently when upgrading). A Global Database
+      // writer endpoint also yields "?" because it has no region, but it is a recognized RDS endpoint.
+      if ("?".equals(this.instanceTemplate.getHost())
+          && !rdsHelper.isRdsDns(this.initialHostSpec.getHost())) {
         LOGGER.warning(
             () -> Messages.get(
                 "RdsHostListProvider.nonRdsHostNoInstancePattern",

@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.Properties;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.logging.Level;
 import java.util.logging.Logger;
 import org.checkerframework.checker.nullness.qual.NonNull;
 import org.checkerframework.checker.nullness.qual.Nullable;
@@ -36,6 +37,7 @@ import software.amazon.jdbc.dialect.Dialect;
 import software.amazon.jdbc.dialect.DialectManager;
 import software.amazon.jdbc.exceptions.ExceptionHandler;
 import software.amazon.jdbc.plugin.OpenedConnectionTracker;
+import software.amazon.jdbc.plugin.bluegreen.BlueGreenConnectionPlugin;
 import software.amazon.jdbc.plugin.cache.DataLocalCacheConnectionPlugin;
 import software.amazon.jdbc.plugin.customendpoint.CustomEndpointMonitorImpl;
 import software.amazon.jdbc.plugin.efm.v3.HostMonitorV3Impl;
@@ -56,6 +58,8 @@ import software.amazon.jdbc.util.Messages;
 import software.amazon.jdbc.util.PropertyUtils;
 import software.amazon.jdbc.util.RdsUtils;
 import software.amazon.jdbc.util.ServiceUtility;
+import software.amazon.jdbc.util.SqlExceptionFactory;
+import software.amazon.jdbc.util.SqlState;
 import software.amazon.jdbc.util.StringUtils;
 import software.amazon.jdbc.util.WrapperUtils;
 import software.amazon.jdbc.util.events.BatchingEventPublisher;
@@ -199,7 +203,7 @@ public class Driver implements java.sql.Driver {
           AwsCredentialsManager.setCustomHandler(configurationProfile.getAwsCredentialsProviderHandler());
         }
       } else {
-        throw new SQLException(
+        throw SqlExceptionFactory.create(SqlState.INVALID_ATTRIBUTE_VALUE,
             Messages.get(
                 "Driver.configurationProfileNotFound",
                 new Object[] {profileName}));
@@ -280,7 +284,7 @@ public class Driver implements java.sql.Driver {
   @Override
   public boolean acceptsURL(final String url) throws SQLException {
     if (url == null) {
-      throw new SQLException(Messages.get("Driver.nullUrl"));
+      throw SqlExceptionFactory.create(SqlState.INVALID_ATTRIBUTE_VALUE, Messages.get("Driver.nullUrl"));
     }
 
     return url.startsWith(PROTOCOL_PREFIX);
@@ -443,6 +447,11 @@ public class Driver implements java.sql.Driver {
   }
 
   public static void releaseResources() {
+    try {
+      BlueGreenConnectionPlugin.releaseResources();
+    } catch (Throwable ex) {
+      LOGGER.log(Level.WARNING, ex, () -> Messages.get("Driver.errorReleasingBlueGreenResources"));
+    }
     CoreServicesContainer.getInstance().getMonitorService().releaseResources();
     StorageService storageService = CoreServicesContainer.getInstance().getStorageService();
     if (storageService instanceof CanReleaseResources) {
@@ -454,6 +463,7 @@ public class Driver implements java.sql.Driver {
     ConnectionProviderManager.releaseResources();
     InternalConnectionPoolService.releaseResources();
     HikariPoolsHolder.closeAllPools();
+    AwsCredentialsManager.clearReusableProviders();
     clearCaches();
     DriverImportantEventService.clear();
   }

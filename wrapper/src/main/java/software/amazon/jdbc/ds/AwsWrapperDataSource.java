@@ -49,6 +49,7 @@ import software.amazon.jdbc.util.LogUtils;
 import software.amazon.jdbc.util.Messages;
 import software.amazon.jdbc.util.PropertyUtils;
 import software.amazon.jdbc.util.ServiceUtility;
+import software.amazon.jdbc.util.SqlExceptionFactory;
 import software.amazon.jdbc.util.SqlState;
 import software.amazon.jdbc.util.StringUtils;
 import software.amazon.jdbc.util.WrapperUtils;
@@ -136,7 +137,7 @@ public class AwsWrapperDataSource implements DataSource, Referenceable, Serializ
           AwsCredentialsManager.setCustomHandler(configurationProfile.getAwsCredentialsProviderHandler());
         }
       } else {
-        throw new SQLException(
+        throw SqlExceptionFactory.create(SqlState.INVALID_ATTRIBUTE_VALUE,
             Messages.get(
                 "AwsWrapperDataSource.configurationProfileNotFound",
                 new Object[] {profileName}));
@@ -347,15 +348,21 @@ public class AwsWrapperDataSource implements DataSource, Referenceable, Serializ
   }
 
   @Override
-  // AwsWrapperDataSource does not support unwrapping; returning null is existing behavior.
-  @SuppressWarnings("return")
   public <T> T unwrap(final Class<T> iface) throws SQLException {
-    return null;
+    if (iface != null && iface.isInstance(this)) {
+      return iface.cast(this);
+    }
+
+    throw SqlExceptionFactory.create(
+        SqlState.GENERAL_ERROR,
+        Messages.get(
+            "AwsWrapperDataSource.cannotUnwrap",
+            new Object[] {iface == null ? null : iface.getName()}));
   }
 
   @Override
   public boolean isWrapperFor(final Class<?> iface) throws SQLException {
-    return false;
+    return iface != null && iface.isInstance(this);
   }
 
   @Override
@@ -373,7 +380,9 @@ public class AwsWrapperDataSource implements DataSource, Referenceable, Serializ
   @Override
   public void setLoginTimeout(final int seconds) throws SQLException {
     if (seconds < 0) {
-      throw new SQLException("Login timeout cannot be a negative value.");
+      throw SqlExceptionFactory.create(
+          SqlState.INVALID_ATTRIBUTE_VALUE,
+          Messages.get("AwsWrapperDataSource.negativeLoginTimeout"));
     }
     loginTimeout = seconds;
   }
@@ -419,7 +428,7 @@ public class AwsWrapperDataSource implements DataSource, Referenceable, Serializ
     try {
       return WrapperUtils.createInstance(this.targetDataSourceClassName, DataSource.class);
     } catch (final InstantiationException instEx) {
-      throw new SQLException(instEx.getMessage(), SqlState.UNKNOWN_STATE.getState(), instEx);
+      throw SqlExceptionFactory.create(SqlState.GENERAL_ERROR, instEx.getMessage(), instEx);
     }
   }
 

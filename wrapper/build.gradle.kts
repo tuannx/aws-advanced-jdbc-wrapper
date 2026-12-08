@@ -40,10 +40,10 @@ if (useJacoco) {
     apply(plugin = "org.gradle.jacoco")
 }
 
-val awsSdkVersion = "2.59.1"
+val awsSdkVersion = "2.59.16"
 val testcontainersVersion = "1.21.4"
-val junitPlatformVersion = "1.14.4"
-val junitJupiterVersion = "5.14.4"
+val junitPlatformVersion = "1.14.5"
+val junitJupiterVersion = "5.14.5"
 val openTelemetryVersion = "1.68.0"
 
 dependencies {
@@ -59,7 +59,7 @@ dependencies {
     optionalImplementation("software.amazon.awssdk:signin:$awsSdkVersion")
     optionalImplementation("com.fasterxml.jackson.core:jackson-databind:2.23.0")
     optionalImplementation("com.zaxxer:HikariCP:4.0.3") // Version 4.+ is compatible with Java 8
-    optionalImplementation("com.mchange:c3p0:0.14.2")
+    optionalImplementation("com.mchange:c3p0:0.15.1")
     optionalImplementation("org.apache.httpcomponents:httpclient:4.5.14")
     optionalImplementation("org.apache.commons:commons-pool2:2.13.1")
     optionalImplementation("org.jsoup:jsoup:1.24.1")
@@ -72,10 +72,10 @@ dependencies {
 
     compileOnly("org.checkerframework:checker-qual:3.55.1")
     compileOnly("com.mysql:mysql-connector-j:26.10.0")
-    compileOnly("org.postgresql:postgresql:42.7.14")
+    compileOnly("org.postgresql:postgresql:42.7.15")
     compileOnly("org.mariadb.jdbc:mariadb-java-client:3.5.11")
     compileOnly("org.osgi:org.osgi.core:6.0.0")
-    compileOnly("org.jetbrains.kotlin:kotlin-stdlib:2.4.21")
+    compileOnly("org.jetbrains.kotlin:kotlin-stdlib:2.5.0")
 
     // The following dependency will be included in federated-auth bundle jar.
     federatedAuthBundleImplementation("org.apache.httpcomponents:httpclient:4.5.14")
@@ -93,11 +93,11 @@ dependencies {
     testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine")
 
     testImplementation("org.apache.commons:commons-dbcp2:2.14.0")
-    testImplementation("org.postgresql:postgresql:42.7.14")
+    testImplementation("org.postgresql:postgresql:42.7.15")
     testImplementation("com.mysql:mysql-connector-j:26.10.0")
     testImplementation("org.mariadb.jdbc:mariadb-java-client:3.5.11")
     testImplementation("com.zaxxer:HikariCP:4.0.3") // Version 4.+ is compatible with Java 8
-    testImplementation("com.mchange:c3p0:0.14.2")
+    testImplementation("com.mchange:c3p0:0.15.1")
     testImplementation("org.springframework.boot:spring-boot-starter-jdbc:2.7.13") // 2.7.13 is the last version compatible with Java 8
     testImplementation("org.mockito:mockito-inline:4.11.0") // 4.11.0 is the last version compatible with Java 8
     testImplementation("software.amazon.awssdk:kms:$awsSdkVersion")
@@ -247,9 +247,9 @@ dependencies {
     // types directly, so the driver has to be on this source set's compile classpath too. It stays
     // compileOnly here for the same reason as in the main source set: pgjdbc is an optional
     // dependency supplied by the application.
-    add(java24.compileOnlyConfigurationName, "org.postgresql:postgresql:42.7.14")
+    add(java24.compileOnlyConfigurationName, "org.postgresql:postgresql:42.7.15")
     // Hibernate test dependencies (Java 17+)
-    add(hibernateTest.implementationConfigurationName, "org.hibernate.orm:hibernate-core:7.4.15.Final")
+    add(hibernateTest.implementationConfigurationName, "org.hibernate.orm:hibernate-core:7.4.17.Final")
     add(hibernateTest.implementationConfigurationName, "jakarta.persistence:jakarta.persistence-api:3.2.0")
 }
 
@@ -682,6 +682,25 @@ tasks.withType<Test> {
     doFirst {
         testReportsDir.deleteRecursively()
     }
+}
+
+val testJava17MultiRelease = tasks.register<Test>("testJava17MultiRelease") {
+    group = "verification"
+    description = "Runs Secrets Manager cache identity coverage against the Java 17 multi-release JAR."
+    javaLauncher.set(javaToolchains.launcherFor {
+        languageVersion.set(JavaLanguageVersion.of(17))
+    })
+    testClassesDirs = sourceSets.test.get().output.classesDirs
+    classpath = files(tasks.jar.flatMap { it.archiveFile }) +
+        (sourceSets.test.get().runtimeClasspath - sourceSets.main.get().output)
+    filter.includeTestsMatching(
+        "software.amazon.jdbc.plugin.AwsSecretsManagerConnectionPlugin2Test." +
+            "testDifferentSecretKeyNamesUseSeparateCacheAndPendingRefreshEntries"
+    )
+}
+
+tasks.test {
+    dependsOn(testJava17MultiRelease)
 }
 
 tasks.register("maskJunitHtmlReport") {

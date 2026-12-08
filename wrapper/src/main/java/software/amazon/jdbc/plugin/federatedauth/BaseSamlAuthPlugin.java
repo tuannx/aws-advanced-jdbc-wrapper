@@ -44,6 +44,8 @@ import software.amazon.jdbc.util.Messages;
 import software.amazon.jdbc.util.RdsUrlType;
 import software.amazon.jdbc.util.RdsUtils;
 import software.amazon.jdbc.util.RegionUtils;
+import software.amazon.jdbc.util.SqlExceptionFactory;
+import software.amazon.jdbc.util.SqlState;
 import software.amazon.jdbc.util.telemetry.TelemetryCounter;
 import software.amazon.jdbc.util.telemetry.TelemetryFactory;
 import software.amazon.jdbc.util.telemetry.TelemetryGauge;
@@ -140,11 +142,16 @@ public abstract class BaseSamlAuthPlugin extends AbstractConnectionPlugin {
 
     final Region region = this.regionUtils.getRegion(host, props, BaseSamlAuthPlugin.IAM_REGION_NAME);
     if (region == null) {
-      throw new SQLException(
+      throw SqlExceptionFactory.create(SqlState.INVALID_ATTRIBUTE_VALUE,
           Messages.get("OktaAuthPlugin.unableToDetermineRegion", new Object[] {BaseSamlAuthPlugin.IAM_REGION_NAME}));
     }
 
+    // The token is signed with the role assumed for the federated user, so the IdP, the user, the
+    // user's password and the role are part of the key: connections using different identities, or a
+    // password the IdP did not accept, must not reuse a token. The password is kept as an HMAC, not in plain text.
     final String cacheKey = IamAuthUtils.getCacheKey(
+        this.getCacheKeyScope(),
+        this.getCredentialsIdentity(props),
         this.getDbUserProperty(props),
         host.getHost(),
         port,
@@ -161,7 +168,7 @@ public abstract class BaseSamlAuthPlugin extends AbstractConnectionPlugin {
       LOGGER.finest(
           () -> Messages.get(
               "AuthenticationToken.useCachedToken",
-              new Object[] {cachedTokenInfo.getToken()}));
+              new Object[] {TokenInfo.maskToken(cachedTokenInfo.getToken())}));
       PropertyDefinition.PASSWORD.set(props, cachedTokenInfo.getToken());
     } else {
       updateAuthenticationToken(hostSpec, props, region, cacheKey, host.getHost(), credentialsProvider);
@@ -183,7 +190,7 @@ public abstract class BaseSamlAuthPlugin extends AbstractConnectionPlugin {
           () -> Messages.get(
               "SamlAuthPlugin.unhandledException",
               new Object[] {exception}));
-      throw new SQLException(exception);
+      throw SqlExceptionFactory.create(SqlState.INVALID_AUTHORIZATION_SPECIFICATION, exception);
     }
   }
 
@@ -225,7 +232,7 @@ public abstract class BaseSamlAuthPlugin extends AbstractConnectionPlugin {
     LOGGER.finest(
         () -> Messages.get(
             "AuthenticationToken.generatedNewToken",
-            new Object[] {token}));
+            new Object[] {TokenInfo.maskToken(token)}));
     PropertyDefinition.PASSWORD.set(props, token);
     this.servicesContainer.getStorageService().set(
         cacheKey,
@@ -248,4 +255,10 @@ public abstract class BaseSamlAuthPlugin extends AbstractConnectionPlugin {
   abstract int getIamTokenExpiration(Properties props);
 
   abstract void checkIdpCredentialsWithFallback(Properties props);
+
+  /** Returns a value that keeps this plugin's cached tokens apart from other plugins' tokens. */
+  abstract String getCacheKeyScope();
+
+  /** Returns the configured values that determine the AWS identity used to sign the token. */
+  abstract @Nullable String[] getCredentialsIdentity(Properties props);
 }

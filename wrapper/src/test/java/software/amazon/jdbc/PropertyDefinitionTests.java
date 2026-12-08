@@ -18,6 +18,8 @@ package software.amazon.jdbc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Properties;
@@ -112,6 +114,43 @@ public class PropertyDefinitionTests {
 
     final Properties maskedProperties = PropertyUtils.maskProperties(properties);
     assertEquals("***", maskedProperties.getProperty(propertyKey));
+  }
+
+  @Test
+  public void testMaskedProperties_IamAccessTokenProperty() {
+    final String tokenPropertyKey = "customToken";
+    final String token = "some_random_token";
+    final Properties properties = new Properties();
+    properties.setProperty("iamAccessTokenPropertyName", tokenPropertyKey);
+    properties.setProperty(tokenPropertyKey, token);
+
+    final Properties maskedProperties = PropertyUtils.maskProperties(properties);
+
+    assertEquals("***", maskedProperties.getProperty(tokenPropertyKey));
+    assertEquals(token, properties.getProperty(tokenPropertyKey));
+  }
+
+  @Test
+  public void testDeclaredChoiceIsCaseInsensitiveAndPreservesSpelling() {
+    final Properties properties = new Properties();
+    properties.setProperty(PropertyDefinition.LOGGER_LEVEL.name, "fInEr");
+
+    assertEquals("fInEr", PropertyDefinition.LOGGER_LEVEL.getString(properties));
+  }
+
+  @Test
+  public void testOptionalDeclaredChoiceAllowsNull() {
+    assertNull(PropertyDefinition.TELEMETRY_TRACES_BACKEND.getString(new Properties()));
+  }
+
+  @Test
+  public void testInvalidDeclaredChoiceIsRejected() {
+    final Properties properties = new Properties();
+    properties.setProperty(PropertyDefinition.LOGGER_LEVEL.name, "VERBOSE");
+
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> PropertyDefinition.LOGGER_LEVEL.getString(properties));
   }
 
 }

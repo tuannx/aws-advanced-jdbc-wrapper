@@ -50,6 +50,18 @@ public class RdsUtils {
   // Instance Endpoint: <instance-name>.<xyz>.<aws-region>.rds.amazonaws.com
   // Example: test-postgres-instance-1.123456789012.us-east-2.rds.amazonaws.com
   //
+  // Cluster Group Writer Endpoint: <cluster-group-id>.rw-<xyz>.db-cluster-group.<aws-region>.rds.amazonaws.com
+  // Example: test-postgres-group.rw-c7qgg0siobwq.db-cluster-group.us-east-1.rds.amazonaws.com
+  //
+  // Cluster Group Reader Endpoint: <cluster-group-id>.ro-<xyz>.db-cluster-group.<aws-region>.rds.amazonaws.com
+  // Example: test-postgres-group.ro-c7qgg0siobwq.db-cluster-group.us-east-1.rds.amazonaws.com
+  //
+  // Data Group Writer Endpoint: <data-group-endpoint-name>.<xyz>.data-group.<aws-region>.rds.amazonaws.com
+  // Example: test-postgres-data.c7qgg0siobwq.data-group.us-east-1.rds.amazonaws.com
+  //
+  // Data Group Reader Endpoint: <data-group-endpoint-name>.ro-<xyz>.data-group.<aws-region>.rds.amazonaws.com
+  // Example: test-postgres-data.ro-c7qgg0siobwq.data-group.us-east-1.rds.amazonaws.com
+  //
   //
   //
   // Similar endpoints for China regions have different structure and are presented below.
@@ -101,6 +113,20 @@ public class RdsUtils {
           "^(?<instance>.+)\\."
               + "(?<dns>cluster-|cluster-ro-)+"
               + "(?<domain>[a-zA-Z0-9]+\\.(?<region>[a-zA-Z0-9\\-]+)"
+              + "\\.(rds|rds-fips)\\.amazonaws\\.(com|au|eu|uk)\\.?)$",
+          Pattern.CASE_INSENSITIVE);
+  private static final Pattern AURORA_CLUSTER_GROUP_DNS_PATTERN =
+      Pattern.compile(
+          "^(?<instance>.+)\\."
+              + "(?<dns>rw-|ro-)"
+              + "(?<domain>[a-zA-Z0-9]+\\.db-cluster-group\\.(?<region>[a-zA-Z0-9\\-]+)"
+              + "\\.(rds|rds-fips)\\.amazonaws\\.(com|au|eu|uk)\\.?)$",
+          Pattern.CASE_INSENSITIVE);
+  private static final Pattern AURORA_DATA_GROUP_DNS_PATTERN =
+      Pattern.compile(
+          "^(?<instance>.+)\\."
+              + "(?<dns>ro-)?"
+              + "(?<domain>[a-zA-Z0-9]+\\.data-group\\.(?<region>[a-zA-Z0-9\\-]+)"
               + "\\.(rds|rds-fips)\\.amazonaws\\.(com|au|eu|uk)\\.?)$",
           Pattern.CASE_INSENSITIVE);
   private static final Pattern AURORA_LIMITLESS_CLUSTER_PATTERN =
@@ -199,6 +225,17 @@ public class RdsUtils {
               + "(?<domain>[a-zA-Z0-9]+\\.global\\.rds\\.amazonaws\\.com\\.?)$",
           Pattern.CASE_INSENSITIVE);
 
+  // The lookups below, except isRdsProxyEndpointDns(), match against this one list. They share cachedPatterns,
+  // so a match cached by one of them must mean the same thing to the others.
+  private static final Pattern[] RDS_DNS_PATTERNS = {
+      AURORA_CLUSTER_GROUP_DNS_PATTERN,
+      AURORA_DATA_GROUP_DNS_PATTERN,
+      AURORA_DNS_PATTERN,
+      AURORA_CHINA_DNS_PATTERN,
+      AURORA_OLD_CHINA_DNS_PATTERN,
+      AURORA_GOV_DNS_PATTERN,
+      AURORA_GLOBAL_WRITER_DNS_PATTERN};
+
   private static final Pattern RDS_PROXY_ENDPOINT_DNS_PATTERN =
       Pattern.compile(
           "^(?<instance>.+)\\.endpoint\\."
@@ -245,8 +282,7 @@ public class RdsUtils {
 
   public boolean isRdsDns(final String host) {
     final String preparedHost = getPreparedHost(host);
-    final Matcher matcher = cacheMatcher(preparedHost,
-        AURORA_DNS_PATTERN, AURORA_CHINA_DNS_PATTERN, AURORA_OLD_CHINA_DNS_PATTERN, AURORA_GOV_DNS_PATTERN);
+    final Matcher matcher = cacheMatcher(preparedHost, RDS_DNS_PATTERNS);
     final String group = getRegexGroup(matcher, DNS_GROUP);
     if (group != null) {
       cachedDnsPatterns.put(preparedHost, group);
@@ -257,7 +293,7 @@ public class RdsUtils {
 
   public boolean isRdsInstance(final String host) {
     final String preparedHost = getPreparedHost(host);
-    return getDnsGroup(preparedHost) == null && isRdsDns(preparedHost);
+    return getDnsGroup(preparedHost) == null && isRdsDns(preparedHost) && !isDataGroupDns(preparedHost);
   }
 
   public boolean isRdsProxyDns(final String host) {
@@ -286,9 +322,31 @@ public class RdsUtils {
       return null;
     }
 
-    final Matcher matcher = cacheMatcher(preparedHost,
-        AURORA_DNS_PATTERN, AURORA_CHINA_DNS_PATTERN, AURORA_OLD_CHINA_DNS_PATTERN, AURORA_GOV_DNS_PATTERN);
-    if (getRegexGroup(matcher, DNS_GROUP) != null) {
+    final Matcher matcher = cacheMatcher(preparedHost, RDS_DNS_PATTERNS);
+    final String dnsGroup = getRegexGroup(matcher, DNS_GROUP);
+    if ((dnsGroup != null && !isGlobalWriterDnsGroup(dnsGroup)) || isDataGroupDns(preparedHost)) {
+      return getRegexGroup(matcher, INSTANCE_GROUP);
+    }
+
+    return null;
+  }
+
+  /**
+   * Returns the Global Database identifier from a global writer endpoint, or null for any other host. Unlike
+   * {@link #getRdsClusterId(String)}, which returns the name of a regional DB cluster, this returns the name of a
+   * global cluster.
+   *
+   * @param host the host name to parse
+   * @return the global cluster identifier, or null if the host is not a global writer endpoint
+   */
+  public @Nullable String getRdsGlobalClusterId(final String host) {
+    final String preparedHost = getPreparedHost(host);
+    if (StringUtils.isNullOrEmpty(preparedHost)) {
+      return null;
+    }
+
+    final Matcher matcher = cacheMatcher(preparedHost, RDS_DNS_PATTERNS);
+    if (isGlobalWriterDnsGroup(getRegexGroup(matcher, DNS_GROUP))) {
       return getRegexGroup(matcher, INSTANCE_GROUP);
     }
 
@@ -301,9 +359,8 @@ public class RdsUtils {
       return null;
     }
 
-    final Matcher matcher = cacheMatcher(preparedHost,
-        AURORA_DNS_PATTERN, AURORA_CHINA_DNS_PATTERN, AURORA_OLD_CHINA_DNS_PATTERN, AURORA_GOV_DNS_PATTERN);
-    if (getRegexGroup(matcher, DNS_GROUP) == null) {
+    final Matcher matcher = cacheMatcher(preparedHost, RDS_DNS_PATTERNS);
+    if (getRegexGroup(matcher, DNS_GROUP) == null && !isDataGroupDns(preparedHost)) {
       return getRegexGroup(matcher, INSTANCE_GROUP);
     }
 
@@ -316,8 +373,11 @@ public class RdsUtils {
       return "?";
     }
 
-    final Matcher matcher = cacheMatcher(preparedHost,
-        AURORA_DNS_PATTERN, AURORA_CHINA_DNS_PATTERN, AURORA_OLD_CHINA_DNS_PATTERN, AURORA_GOV_DNS_PATTERN);
+    final Matcher matcher = cacheMatcher(preparedHost, RDS_DNS_PATTERNS);
+    if (isGlobalWriterDnsGroup(getRegexGroup(matcher, DNS_GROUP))) {
+      // A global writer endpoint has no AWS region, so no instance endpoint pattern can be built from it.
+      return "?";
+    }
     final String group = getRegexGroup(matcher, DOMAIN_GROUP);
     return group == null ? "?" : "?." + group;
   }
@@ -328,8 +388,7 @@ public class RdsUtils {
       return null;
     }
 
-    final Matcher matcher = cacheMatcher(preparedHost,
-        AURORA_DNS_PATTERN, AURORA_CHINA_DNS_PATTERN, AURORA_OLD_CHINA_DNS_PATTERN, AURORA_GOV_DNS_PATTERN);
+    final Matcher matcher = cacheMatcher(preparedHost, RDS_DNS_PATTERNS);
     final String group = getRegexGroup(matcher, REGION_GROUP);
     if (group != null) {
       return group;
@@ -396,8 +455,29 @@ public class RdsUtils {
   }
 
   public boolean isGlobalDbWriterClusterDns(final String host) {
+    return isGlobalWriterDnsGroup(getDnsGroup(getPreparedHost(host)));
+  }
+
+  public boolean isClusterGroupWriterDns(final String host) {
     final String dnsGroup = getDnsGroup(getPreparedHost(host));
-    return dnsGroup != null && dnsGroup.equalsIgnoreCase("global-");
+    return dnsGroup != null && dnsGroup.equalsIgnoreCase("rw-");
+  }
+
+  public boolean isClusterGroupReaderDns(final String host) {
+    final String preparedHost = getPreparedHost(host);
+    final String dnsGroup = getDnsGroup(preparedHost);
+    return dnsGroup != null && dnsGroup.equalsIgnoreCase("ro-") && !isDataGroupDns(preparedHost);
+  }
+
+  public boolean isDataGroupWriterDns(final String host) {
+    final String preparedHost = getPreparedHost(host);
+    return isDataGroupDns(preparedHost) && getDnsGroup(preparedHost) == null;
+  }
+
+  public boolean isDataGroupReaderDns(final String host) {
+    final String preparedHost = getPreparedHost(host);
+    final String dnsGroup = getDnsGroup(preparedHost);
+    return dnsGroup != null && dnsGroup.equalsIgnoreCase("ro-") && isDataGroupDns(preparedHost);
   }
 
   public boolean isIP(final String ip) {
@@ -434,6 +514,14 @@ public class RdsUtils {
       return RdsUrlType.RDS_CUSTOM_CLUSTER;
     } else if (isLimitlessDbShardGroupDns(host)) {
       return RdsUrlType.RDS_AURORA_LIMITLESS_DB_SHARD_GROUP;
+    } else if (isClusterGroupWriterDns(host)) {
+      return RdsUrlType.RDS_CLUSTER_GROUP_WRITER;
+    } else if (isClusterGroupReaderDns(host)) {
+      return RdsUrlType.RDS_CLUSTER_GROUP_READER;
+    } else if (isDataGroupWriterDns(host)) {
+      return RdsUrlType.RDS_DATA_GROUP_WRITER;
+    } else if (isDataGroupReaderDns(host)) {
+      return RdsUrlType.RDS_DATA_GROUP_READER;
     } else if (isRdsProxyDns(host)) {
       return RdsUrlType.RDS_PROXY;
     } else if (isRdsProxyEndpointDns(host)) {
@@ -528,6 +616,17 @@ public class RdsUtils {
     }
   }
 
+  // A data group writer endpoint has no DNS prefix, so its DNS group alone cannot tell it apart from an instance
+  // endpoint, and a data group reader endpoint shares the "ro-" prefix with a cluster group reader endpoint.
+  private boolean isDataGroupDns(final String host) {
+    return !StringUtils.isNullOrEmpty(host) && AURORA_DATA_GROUP_DNS_PATTERN.matcher(host).find();
+  }
+
+  // Every check for a Global Database writer endpoint goes through here, so they all agree on which hosts those are.
+  private static boolean isGlobalWriterDnsGroup(final @Nullable String dnsGroup) {
+    return "global-".equalsIgnoreCase(dnsGroup);
+  }
+
   private @Nullable String getDnsGroup(final String host) {
     if (StringUtils.isNullOrEmpty(host)) {
       return null;
@@ -536,9 +635,7 @@ public class RdsUtils {
     if (cached != null) {
       return cached;
     }
-    final Matcher matcher = cacheMatcher(host,
-        AURORA_DNS_PATTERN, AURORA_CHINA_DNS_PATTERN, AURORA_OLD_CHINA_DNS_PATTERN,
-        AURORA_GOV_DNS_PATTERN, AURORA_GLOBAL_WRITER_DNS_PATTERN);
+    final Matcher matcher = cacheMatcher(host, RDS_DNS_PATTERNS);
     final String group = getRegexGroup(matcher, DNS_GROUP);
     if (group != null) {
       cachedDnsPatterns.put(host, group);

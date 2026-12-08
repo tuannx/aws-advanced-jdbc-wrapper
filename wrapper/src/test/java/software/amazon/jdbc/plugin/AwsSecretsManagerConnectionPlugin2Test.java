@@ -19,6 +19,7 @@ package software.amazon.jdbc.plugin;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -42,10 +43,12 @@ import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.AfterEach;
@@ -56,6 +59,9 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.secretsmanager.SecretsManagerClient;
 import software.amazon.awssdk.services.secretsmanager.model.GetSecretValueRequest;
@@ -67,9 +73,11 @@ import software.amazon.jdbc.HostSpecBuilder;
 import software.amazon.jdbc.JdbcCallable;
 import software.amazon.jdbc.PluginServiceImpl;
 import software.amazon.jdbc.PropertyDefinition;
+import software.amazon.jdbc.authentication.AwsCredentialsManager;
 import software.amazon.jdbc.hostavailability.SimpleHostAvailabilityStrategy;
 import software.amazon.jdbc.plugin.AwsSecretsManagerConnectionPlugin.Secret;
 import software.amazon.jdbc.util.FullServicesContainer;
+import software.amazon.jdbc.util.IamAuthUtils;
 import software.amazon.jdbc.util.Pair;
 import software.amazon.jdbc.util.storage.StorageService;
 import software.amazon.jdbc.util.telemetry.GaugeCallable;
@@ -92,7 +100,13 @@ public class AwsSecretsManagerConnectionPlugin2Test {
   private static final String TEST_HOST = "test-domain";
   private static final int TEST_PORT = 5432;
 
-  private static final Pair<String, String> SECRET_CACHE_KEY = Pair.create(TEST_SECRET_ID, TEST_REGION);
+  // The cached secret is keyed on the AWS identity that read it, so tests sign with fixed credentials.
+  private static final AwsCredentialsProvider TEST_CREDENTIALS_PROVIDER =
+      StaticCredentialsProvider.create(AwsBasicCredentials.create("AKIDTESTKEY", "test-secret-key"));
+  private static final String SECRET_CACHE_KEY = AwsSecretsManagerConnectionPlugin.buildSecretCacheKey(
+      TEST_SECRET_ID, TEST_REGION, null,
+      IamAuthUtils.getCredentialsIdentity(TEST_CREDENTIALS_PROVIDER.resolveCredentials()),
+      "username", "password");
   private static final HostSpec TEST_HOSTSPEC = new HostSpecBuilder(new SimpleHostAvailabilityStrategy())
       .host(TEST_HOST).port(TEST_PORT).build();
   private static final GetSecretValueResponse VALID_GET_SECRET_VALUE_RESPONSE =
@@ -121,6 +135,7 @@ public class AwsSecretsManagerConnectionPlugin2Test {
   @BeforeEach
   public void init() {
     closeable = MockitoAnnotations.openMocks(this);
+    AwsCredentialsManager.setCustomHandler((hostSpec, props) -> TEST_CREDENTIALS_PROVIDER);
 
     testProps = new Properties();
     REGION_PROPERTY.set(testProps, TEST_REGION);
@@ -152,6 +167,7 @@ public class AwsSecretsManagerConnectionPlugin2Test {
 
   @AfterEach
   void cleanUp() throws Exception {
+    AwsCredentialsManager.resetCustomHandler();
     closeable.close();
     cache.clear();
     AwsSecretsManagerConnectionPlugin2.pendingRefreshes.clear();
@@ -418,6 +434,75 @@ public class AwsSecretsManagerConnectionPlugin2Test {
         "Expected exactly one Secrets Manager fetch, but got " + fetchCount.get());
   }
 
+  /** Different JSON field names use separate cache entries and in-flight refreshes. */
+  @Test
+  public void testDifferentSecretKeyNamesUseSeparateCacheAndPendingRefreshEntries() throws Exception {
+    final Properties appProps = copyProps();
+    AwsSecretsManagerConnectionPlugin.SECRETS_MANAGER_SECRET_USERNAME_PROPERTY.set(appProps, "app_user");
+    AwsSecretsManagerConnectionPlugin.SECRETS_MANAGER_SECRET_PASSWORD_PROPERTY.set(appProps, "app_password");
+
+    final String appCacheKey = AwsSecretsManagerConnectionPlugin.buildSecretCacheKey(
+        TEST_SECRET_ID, TEST_REGION, null,
+        IamAuthUtils.getCredentialsIdentity(TEST_CREDENTIALS_PROVIDER.resolveCredentials()),
+        "app_user", "app_password");
+    cache.put(SECRET_CACHE_KEY, new Secret("staleDefaultUser", "staleDefaultPassword",
+        Instant.now().minusSeconds(10)));
+    cache.put(appCacheKey, new Secret("staleAppUser", "staleAppPassword", Instant.now().minusSeconds(10)));
+
+    final AtomicInteger fetchCount = new AtomicInteger();
+    final CountDownLatch refreshesStarted = new CountDownLatch(2);
+    final CountDownLatch refreshesCanProceed = new CountDownLatch(1);
+    final GetSecretValueResponse response = GetSecretValueResponse.builder()
+        .secretString("{\"username\": \"defaultUser\", \"password\": \"defaultPassword\", "
+            + "\"app_user\": \"appUser\", \"app_password\": \"appPassword\"}")
+        .build();
+    final SecretsManagerClient slowClient = new SecretsManagerClient() {
+      @Override
+      public GetSecretValueResponse getSecretValue(final GetSecretValueRequest request) {
+        fetchCount.incrementAndGet();
+        refreshesStarted.countDown();
+        try {
+          refreshesCanProceed.await(10, TimeUnit.SECONDS);
+        } catch (final InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+        return response;
+      }
+
+      @Override
+      public String serviceName() {
+        return "secretsmanager";
+      }
+
+      @Override
+      public void close() {
+      }
+    };
+
+    final AwsSecretsManagerConnectionPlugin2 defaultPlugin = new AwsSecretsManagerConnectionPlugin2(
+        mockServicesContainer, testProps, (host, r) -> slowClient, (id) -> mockGetValueRequest);
+    final AwsSecretsManagerConnectionPlugin2 appPlugin = new AwsSecretsManagerConnectionPlugin2(
+        mockServicesContainer, appProps, (host, r) -> slowClient, (id) -> mockGetValueRequest);
+    when(connectFunc.call()).thenReturn(mockConnection);
+
+    try {
+      defaultPlugin.connect(TEST_PROTOCOL, TEST_HOSTSPEC, copyProps(), true, connectFunc);
+      appPlugin.connect(TEST_PROTOCOL, TEST_HOSTSPEC, appProps, true, connectFunc);
+
+      assertTrue(refreshesStarted.await(5, TimeUnit.SECONDS), "Both refreshes should have started");
+      assertEquals(2, AwsSecretsManagerConnectionPlugin2.pendingRefreshes.size());
+      assertTrue(AwsSecretsManagerConnectionPlugin2.pendingRefreshes.containsKey(SECRET_CACHE_KEY));
+      assertTrue(AwsSecretsManagerConnectionPlugin2.pendingRefreshes.containsKey(appCacheKey));
+    } finally {
+      refreshesCanProceed.countDown();
+      waitForPendingRefreshes();
+    }
+
+    assertEquals(2, fetchCount.get());
+    assertEquals("defaultUser", cache.get(SECRET_CACHE_KEY).getUsername());
+    assertEquals("appUser", cache.get(appCacheKey).getUsername());
+  }
+
   /** pendingRefreshes is cleaned up after the async refresh completes. */
   @Test
   public void testPendingRefreshesCleanedUpAfterCompletion() throws Exception {
@@ -443,7 +528,7 @@ public class AwsSecretsManagerConnectionPlugin2Test {
   @Test
   public void testInterruptedDuringSynchronousFetch() throws Exception {
     final CompletableFuture<Secret> neverCompleting = new CompletableFuture<>();
-    AwsSecretsManagerConnectionPlugin2.pendingRefreshes.put(this.plugin.secretKey, neverCompleting);
+    AwsSecretsManagerConnectionPlugin2.pendingRefreshes.put(SECRET_CACHE_KEY, neverCompleting);
 
     final List<Exception> caught = new ArrayList<>();
     final boolean[] wasInterrupted = {false};
@@ -474,7 +559,30 @@ public class AwsSecretsManagerConnectionPlugin2Test {
     assertEquals(1, caught.size());
     assertTrue(caught.get(0) instanceof SQLException,
         "Exception should be SQLException, got: " + caught.get(0).getClass().getName());
+    final SQLException exception = (SQLException) caught.get(0);
+    assertEquals("70100", exception.getSQLState());
+    assertTrue(exception.getCause() instanceof InterruptedException);
     assertTrue(wasInterrupted[0], "Thread interrupt status should be restored");
+  }
+
+  @Test
+  public void testTimeoutDuringSynchronousFetch() {
+    final TimeoutException timeoutException = new TimeoutException("fetch timed out");
+    final CompletableFuture<Secret> timingOutFuture = new CompletableFuture<Secret>() {
+      @Override
+      public Secret get(final long timeout, final TimeUnit unit)
+          throws InterruptedException, ExecutionException, TimeoutException {
+        throw timeoutException;
+      }
+    };
+    AwsSecretsManagerConnectionPlugin2.pendingRefreshes.put(SECRET_CACHE_KEY, timingOutFuture);
+
+    final SQLException exception = assertThrows(
+        SQLException.class,
+        () -> plugin.connect(TEST_PROTOCOL, TEST_HOSTSPEC, copyProps(), true, connectFunc));
+
+    assertEquals("HYT00", exception.getSQLState());
+    assertSame(timeoutException, exception.getCause());
   }
 
   private Properties copyProps() {

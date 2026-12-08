@@ -47,6 +47,8 @@ import software.amazon.jdbc.ConnectionPluginManager;
 import software.amazon.jdbc.JdbcMethod;
 import software.amazon.jdbc.Rebindable;
 import software.amazon.jdbc.util.Messages;
+import software.amazon.jdbc.util.SqlExceptionFactory;
+import software.amazon.jdbc.util.SqlState;
 import software.amazon.jdbc.util.WrapperUtils;
 
 public class CallableStatementWrapper implements CallableStatement, Rebindable {
@@ -119,7 +121,8 @@ public class CallableStatementWrapper implements CallableStatement, Rebindable {
     final PreparedStatementWrapper.@Nullable Repreparer currentRepreparer = this.repreparer;
     final @Nullable PreparedStatementRecorder currentRecorder = this.recorder;
     if (currentRepreparer == null || currentRecorder == null) {
-      throw new SQLException(Messages.get("PreparedStatementWrapper.notRebindable"));
+      throw SqlExceptionFactory.create(
+          SqlState.FEATURE_NOT_SUPPORTED, Messages.get("PreparedStatementWrapper.notRebindable"));
     }
     final PreparedStatement old = currentRecorder.getTarget();
     final PreparedStatement fresh = currentRepreparer.reprepare(newConnection);
@@ -160,13 +163,17 @@ public class CallableStatementWrapper implements CallableStatement, Rebindable {
 
   @Override
   public void addBatch(String sql) throws SQLException {
-    if (this.pluginManager.mustUsePipeline(JdbcMethod.CALLABLESTATEMENT_ADDBATCH)) {
+    // This adds the SQL given as the argument, not the prepared call, so it is reported as the
+    // inherited Statement.addBatch(String) and plugins that check SQL passed to a Statement see it.
+    // The no-argument addBatch() run for every row of a callable batch keeps its own method and
+    // stays out of their pipeline.
+    if (this.pluginManager.mustUsePipeline(JdbcMethod.STATEMENT_ADDBATCH)) {
       WrapperUtils.runWithPlugins(
           SQLException.class,
           this.connectionWrapper,
           this.pluginManager,
           this.statement,
-          JdbcMethod.CALLABLESTATEMENT_ADDBATCH,
+          JdbcMethod.STATEMENT_ADDBATCH,
           () -> this.statement.addBatch(sql),
           sql);
     } else {
