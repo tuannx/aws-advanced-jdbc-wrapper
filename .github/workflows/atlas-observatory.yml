@@ -1,0 +1,29 @@
+name: GitHub Atlas Architecture Observatory
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+  pull-requests: write
+
+concurrency:
+  group: atlas-observatory-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  observatory:
+    uses: arcade-red-team/.github/.github/workflows/atlas-observatory-reusable.yml@main
+    with:
+      upstream-repo: "aws/aws-advanced-jdbc-wrapper"
+      source-path: "wrapper/src/main/java"
+      language: "java"
+      rulite-lang: "jvm"
+      language-label: "Java"
+      exclude-dirs: ""
